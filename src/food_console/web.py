@@ -36,7 +36,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from . import _use_ant_profile
+from . import _use_ant_profile, shared_login
 from .agent import MODEL, OrderAgent
 from .store import Store
 from .credentials import AccountChanged, credential_fingerprint
@@ -69,7 +69,9 @@ from .stats import (
 
 STATIC = Path(__file__).with_name("static")
 SESSION_COOKIE = "food_console_session"
-SESSION_SECONDS = 8 * 3600
+SESSION_SECONDS = 8 * 3600       # a browser session when --remember-days is 0 (not remembered)
+REMEMBER_DAYS = 30               # default: a signed-in browser stays signed in for 30 days after last use
+SLIDE_AFTER_SECONDS = 3600       # renew a remembered session at most hourly
 APPROVAL_SECONDS = 120
 MAX_REQUEST_BYTES = 64_000
 
@@ -111,13 +113,19 @@ SIGNED_OUT_PAGE = """<!doctype html><meta charset="utf-8"><title>Food Console</t
 Each link works once; after it is used a new one is printed for the next browser.</p></body>"""
 
 
+def _sid_hash(sid: str) -> str:
+    return hashlib.sha256(sid.encode()).hexdigest()
+
+
 class AppState:
     def __init__(self, args: argparse.Namespace):
         self.args = args
         # One-time sign-in token for the printed link; it rotates after each use, so a copy
         # left in browser history or shell scrollback can't be replayed.
         self.login_token = secrets.token_urlsafe(24)
-        # Session ids handed out as HttpOnly, SameSite=Strict cookies.
+        # Session ids handed out as HttpOnly, SameSite=Strict cookies -> expiry (Unix time). With a
+        # store and --remember-days > 0 they are also kept (as SHA-256 hashes) in the encrypted
+        # database, so a signed-in browser stays signed in across food-ui restarts.
         self.sessions: dict[str, float] = {}
         self.mcp: MCPBridge | None = None
         self.store: Store | None = None
@@ -139,14 +147,51 @@ class AppState:
     def login_url(self) -> str:
         return f"http://127.0.0.1:{self.args.port}/login?t={self.login_token}"
 
+    @property
+    def remember_seconds(self) -> float:
+        return max(0.0, float(getattr(self.args, "remember_days", 0) or 0)) * 86400
+
+    def session_seconds(self) -> float:
+        return self.remember_seconds or SESSION_SECONDS
+
+    def _persist(self) -> bool:
+        return self.store is not None and self.remember_seconds > 0
+
+    def new_session(self) -> str:
+        sid = secrets.token_urlsafe(32)
+        self.sessions[sid] = time.time() + self.session_seconds()
+        if self._persist():
+            self.store.remember_session(_sid_hash(sid), self.sessions[sid])
+        return sid
+
     def valid_session(self, sid: str) -> bool:
+        now = time.time()
         for session, expires in list(self.sessions.items()):
-            if expires <= time.monotonic():
+            if expires <= now:
                 self.revoke(session)
-        return bool(sid and sid in self.sessions)
+        if not sid:
+            return False
+        if sid not in self.sessions and self._persist():
+            expires = self.store.session_expiry(_sid_hash(sid))  # remembered from an earlier run
+            if expires:
+                self.sessions[sid] = expires
+        if sid not in self.sessions:
+            return False
+        if self._persist() and self.sessions[sid] - now < self.remember_seconds - SLIDE_AFTER_SECONDS:
+            self.sessions[sid] = now + self.remember_seconds  # sliding: 30 days from last use
+            self.store.remember_session(_sid_hash(sid), self.sessions[sid])
+        return True
+
+    def revoke_all(self) -> None:
+        for sid in list(self.sessions):
+            self.revoke(sid)
+        if self.store is not None:
+            self.store.forget_all_sessions()
 
     def revoke(self, sid: str) -> None:
         self.sessions.pop(sid, None)
+        if sid and self.store is not None:
+            self.store.forget_session(_sid_hash(sid))
         for key, owner in list(self.pending_sessions.items()):
             fut = self.pending.get(key)
             if owner == sid and fut is not None and not fut.done():
@@ -243,18 +288,27 @@ def build_app(state: AppState) -> Starlette:
     script = html.split("<script>", 1)[1].split("</script>", 1)[0]
     script_hash = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
 
+    def with_cookie(response: Response, sid: str) -> Response:
+        # Persistent cookie only when the session is remembered; otherwise it ends with the browser.
+        max_age = int(state.sessions.get(sid, time.time()) - time.time()) if state.remember_seconds else None
+        response.set_cookie(SESSION_COOKIE, sid, httponly=True, samesite="strict", path="/", max_age=max_age)
+        return response
+
     async def login(request: Request) -> Response:
         token = request.query_params.get("t", "")
+        current = request.cookies.get(SESSION_COOKIE, "")
+        if state.valid_session(current):
+            # Already signed in (e.g. food-ui opened its link in a remembered browser): no new session.
+            if token and secrets.compare_digest(token, state.login_token):
+                state.login_token = secrets.token_urlsafe(24)
+            return with_cookie(RedirectResponse("/", status_code=303), current)
         if not token or not secrets.compare_digest(token, state.login_token):
             return HTMLResponse(SIGNED_OUT_PAGE.format(
                 msg="This sign-in link was already used or is not valid."), status_code=403)
-        sid = secrets.token_urlsafe(32)
-        state.sessions[sid] = time.monotonic() + SESSION_SECONDS
+        sid = state.new_session()
         state.login_token = secrets.token_urlsafe(24)
         print(f"A browser signed in. One-time link for another browser: {state.login_url()}")
-        response = RedirectResponse("/", status_code=303)
-        response.set_cookie(SESSION_COOKIE, sid, httponly=True, samesite="strict", path="/", max_age=SESSION_SECONDS)
-        return response
+        return with_cookie(RedirectResponse("/", status_code=303), sid)
 
     async def logout_session(request: Request) -> Response:
         state.revoke(request.cookies.get(SESSION_COOKIE, ""))
@@ -265,9 +319,10 @@ def build_app(state: AppState) -> Starlette:
         return response
 
     async def index(request: Request) -> Response:
-        if not state.valid_session(request.cookies.get(SESSION_COOKIE, "")):
+        sid = request.cookies.get(SESSION_COOKIE, "")
+        if not state.valid_session(sid):
             return HTMLResponse(SIGNED_OUT_PAGE.format(msg="You are not signed in."), status_code=401)
-        return FileResponse(STATIC / "index.html")
+        return with_cookie(FileResponse(STATIC / "index.html"), sid)  # renews the remembered cookie
 
     async def favicon(request: Request) -> Response:
         return Response(status_code=204)
@@ -286,6 +341,7 @@ def build_app(state: AppState) -> Starlette:
 
     async def reconnect(request: Request) -> Response:
         assert state.mcp
+        _share_logins(state.args.config)
         results = await state.mcp.reconnect()
         return JSONResponse({"results": results, "connected": list(state.mcp.sessions), "failed": state.mcp.failed,
                              "tool_count": len(state.mcp.tools)})
@@ -549,8 +605,7 @@ def build_app(state: AppState) -> Starlette:
                 try:
                     state.store.ensure_identity()
                 except AccountChanged as exc:
-                    for sid in list(state.sessions):
-                        state.revoke(sid)
+                    state.revoke_all()  # a different service account: every browser signs in again
                     if state.chat:
                         state.chat.messages.clear()
                     return JSONResponse({"error": str(exc)}, status_code=409)
@@ -612,7 +667,16 @@ SERVER_NAMES = {"zomato": "Zomato", "food": "Swiggy Food", "instamart": "Swiggy 
                 "blinkit": "Blinkit"}
 
 
-async def _auto_reconnect(mcp: MCPBridge, base: float = 120, cap: float = 900) -> None:
+def _share_logins(config: Path) -> None:
+    """Copy a shared login (Swiggy) to members without one, before (re)connecting them."""
+    try:
+        if copied := shared_login.share(config):
+            print(shared_login.describe(copied))
+    except Exception as exc:  # never block startup or reconnects on this convenience
+        print(f"Could not share logins between servers: {exc}")
+
+
+async def _auto_reconnect(mcp: MCPBridge, config: Path = DEFAULT_CONFIG, base: float = 120, cap: float = 900) -> None:
     """Retry offline servers in the background, backing off while they keep failing."""
     delay = base
     while True:
@@ -620,6 +684,7 @@ async def _auto_reconnect(mcp: MCPBridge, base: float = 120, cap: float = 900) -
         if not mcp.failed:
             delay = base
             continue
+        _share_logins(config)
         results = await mcp.reconnect()
         for label, result in results.items():
             name = SERVER_NAMES.get(label, label)
@@ -643,7 +708,8 @@ async def _serve(args: argparse.Namespace) -> None:
     operations = {labels.get(key, key): entries[key].get("readOnlyOperations", {}) for key in keys}
     payments = {labels.get(key, key): entries[key].get("paymentTools", {}) for key in keys}
 
-    print("Connecting to MCP servers (first run opens a browser login per server) ...")
+    _share_logins(args.config)
+    print("Connecting to MCP servers (first run opens a browser login per server, one for all of Swiggy) ...")
     print(f"mcp-remote logs: {LOG_DIR}")
     store = Store(credential_source=lambda: credential_fingerprint(args.config))
     print(f"Local cache: {store.path}")
@@ -662,13 +728,19 @@ async def _serve(args: argparse.Namespace) -> None:
             print("Offline for now (retried automatically, or click the server in the page header):")
             for label, reason in mcp.failed.items():
                 print(f"  - {SERVER_NAMES.get(label, label)}: {reason}")
-        retry_task = asyncio.create_task(_auto_reconnect(mcp))
+        retry_task = asyncio.create_task(_auto_reconnect(mcp, args.config))
 
         url = state.login_url()
         config = uvicorn.Config(build_app(state), host="127.0.0.1", port=args.port, log_level="warning")
         server = uvicorn.Server(config)
+        remembered = store.remembered_sessions() if state.remember_seconds else 0
         print(f"\nOpen: {url}\n(One-time sign-in link: it stops working once used, and a new one is printed "
               "for each further browser. Ctrl+C to stop.)")
+        if state.remember_seconds:
+            days = args.remember_days
+            print(f"Signed-in browsers stay signed in for {days:g} days after last use, across restarts"
+                  + (f" ({remembered} remembered: just open http://127.0.0.1:{args.port}/)." if remembered else ".")
+                  + " Sign out in the page, or `food-cache clear sessions`, to forget them.")
         if not args.no_browser:
             with contextlib.suppress(Exception):
                 webbrowser.open(url)
@@ -694,6 +766,9 @@ def main() -> None:
     p.add_argument("--no-browser", action="store_true", help="don't open the browser automatically")
     p.add_argument("--cache-ttl", type=float, default=60,
                    help="seconds an identical read-only request is answered from the local cache (0 = only as fallback)")
+    p.add_argument("--remember-days", type=float, default=float(os.environ.get("FOOD_UI_REMEMBER_DAYS", REMEMBER_DAYS)),
+                   help=f"keep a signed-in browser signed in across restarts for this many days after last use "
+                        f"(default {REMEMBER_DAYS}; 0 = sign in again every start, sessions end after 8 hours)")
     args = p.parse_args()
     try:
         asyncio.run(_serve(args))

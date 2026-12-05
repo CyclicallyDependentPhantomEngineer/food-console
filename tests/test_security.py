@@ -272,8 +272,12 @@ def test_approval_requires_review_and_is_bound_to_args_session_and_one_use(clien
     assert client.post(path, json=body).json()["result"] == "placed approved"
     assert client.post(path, json=body).status_code == 409
     review = client.post(path, json={"args": args}).json()["approval_id"]
-    client.get(f"/login?t={client.state.login_token}", follow_redirects=False)
-    assert client.post(path, json={**body, "approval_id": review}).status_code == 409
+    # Another browser session cannot confirm this session's review.
+    from starlette.testclient import TestClient
+    other = TestClient(client.app, base_url=str(client.base_url))
+    other.get(f"/login?t={client.state.login_token}", follow_redirects=False)
+    other.headers["X-Food-Console"] = "1"
+    assert other.post(path, json={**body, "approval_id": review}).status_code == 409
 
 
 def test_session_expiry_logout_request_limit_and_csp(client):

@@ -78,7 +78,9 @@ def test_login_link_is_one_time_and_cookie_is_locked_down(client):
     replay = TestClient(client.app, base_url=f"http://127.0.0.1:{PORT}")
     assert replay.get(f"/login?t={link}", follow_redirects=False).status_code == 403
     assert replay.get(f"/login?t={state.login_token}", follow_redirects=False).status_code == 303
-    assert replay.get("/login?t=", follow_redirects=False).status_code == 403
+    assert fresh.get("/login?t=", follow_redirects=False).status_code == 303  # signed in already: no new session
+    anon = TestClient(client.app, base_url=f"http://127.0.0.1:{PORT}")
+    assert anon.get("/login?t=", follow_redirects=False).status_code == 403
 
 
 def test_bad_host_rejected(client):
