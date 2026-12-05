@@ -15,6 +15,7 @@ from pathlib import Path
 
 from mcp import StdioServerParameters
 
+from . import shared_login
 from .mcp_bridge import (
     DEFAULT_CONFIG,
     PROVIDERS,
@@ -123,15 +124,26 @@ async def _login_one(key: str, params: StdioServerParameters, timeout: float) ->
 
 
 async def login(
-    servers: list[tuple[str, StdioServerParameters]], *, force: bool, timeout: float, kill_stale: bool = False
+    servers: list[tuple[str, StdioServerParameters]], *, force: bool, timeout: float, kill_stale: bool = False,
+    config: Path = DEFAULT_CONFIG,
 ) -> int:
     failed = 0
+    signed_in: set[str] = set()  # sharedLogin groups signed in by this run (one browser login each)
     # One at a time: parallel mcp-remote logins compete for the same OAuth callback port.
     for key, params in servers:
         if key in LOCAL_SESSIONS:
             failed += 0 if await _blinkit_login(force) else 1
             continue
         url = server_url(params)
+        group = shared_login.group_of(key, config)
+        if group and (group[0] in signed_in or not force):
+            # Swiggy Food, Instamart and Dineout share one login: reuse a member's instead of a new browser login.
+            if group[0] in signed_in and url:
+                logout(url, clear_cache=False)  # replaced by this run's fresh login below
+            if shared_login.share(config, only=[key]):
+                print(f"{key}: logged in with your {group[0].title()} login (one sign-in covers "
+                      f"{', '.join(k for k, _ in group[1])}).")
+                continue
         if _token_file(params) and not force:
             print(f"{key}: already logged in (use --force to log in again).")
             continue
@@ -152,10 +164,19 @@ async def login(
             logout(url)
         if not await _login_one(key, params, timeout):
             failed += 1
+        elif group:
+            signed_in.add(group[0])
     return 1 if failed else 0
 
 
-def do_logout(servers: list[tuple[str, StdioServerParameters]]) -> int:
+def do_logout(servers: list[tuple[str, StdioServerParameters]], config: Path = DEFAULT_CONFIG) -> int:
+    # A shared login (Swiggy Food/Instamart/Dineout) is one login: logging out of one logs out all,
+    # otherwise the next start would copy it straight back from a remaining member.
+    keys = [k for k, _ in servers]
+    extra = [k for k in shared_login.expand(keys, config) if k not in keys]
+    if extra:
+        print(f"Also logging out of {', '.join(extra)}: they share the same login.")
+        servers = list(servers) + [(k, load_server_params(k, config)) for k in extra]
     for key, params in servers:
         if key in LOCAL_SESSIONS:
             from .blinkit.session import clear
@@ -190,10 +211,11 @@ def main() -> None:
     if args.action == "status":
         code = status(servers)
     elif args.action == "logout":
-        code = do_logout(servers)
+        code = do_logout(servers, args.config)
     else:
         try:
-            code = asyncio.run(login(servers, force=args.force, timeout=args.timeout, kill_stale=args.kill_stale))
+            code = asyncio.run(login(servers, force=args.force, timeout=args.timeout, kill_stale=args.kill_stale,
+                                     config=args.config))
         except KeyboardInterrupt:
             print("\nLogin cancelled.")
             code = 130

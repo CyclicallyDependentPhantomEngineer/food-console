@@ -179,11 +179,12 @@ different profile, pass `--profile <name>` or set `ANTHROPIC_PROFILE`.
 
 ### 3. Sign in to the services
 
-Sign in once per service; tokens are reused afterwards.
+Sign in once per service; tokens are reused afterwards. Swiggy Food, Instamart and Dineout
+share one Swiggy login: you sign in once and the other two use it.
 
 ```bash
 uv run food-auth login --app zomato      # browser login
-uv run food-auth login --app swiggy      # three browser logins, one after another
+uv run food-auth login --app swiggy      # one browser login covers Food, Instamart and Dineout
 uv run food-auth login --app district
 uv run food-auth login --app zepto
 uv run food-auth login --app blinkit     # optional, unofficial: mobile number + SMS OTP in the terminal
@@ -211,6 +212,13 @@ uv run zomato-chat           # or a terminal chat
 `food-ui` prints a **one-time sign-in link** such as
 `http://127.0.0.1:8765/login?t=…` and opens it. Each link works once; a fresh one is
 printed for the next browser. Stop with Ctrl+C.
+
+**You sign in once.** A signed-in browser stays signed in across `food-ui` restarts for 30
+days after you last used it, so after the first time just open `http://127.0.0.1:8765/`
+(or let `food-ui` open its link, which keeps your existing session). **Sign out** in the
+page forgets that browser; `uv run food-cache clear sessions` forgets every browser.
+`--remember-days N` changes the 30 days; `--remember-days 0` restores the old behaviour
+(a new link every start, sessions end after eight hours).
 
 ## Using the web dashboard
 
@@ -635,8 +643,12 @@ after review cannot change the approved call.
 
 - Listens on `127.0.0.1` only and rejects any other `Host` header (blocks DNS rebinding).
 - One-time sign-in link sets an `HttpOnly`, `SameSite=Strict` session cookie; the link
-  stops working after use. Sessions expire after eight hours; **Sign out** revokes the
-  session and its pending approvals.
+  stops working after use. A signed-in browser is remembered for 30 days after last use
+  (`--remember-days`): only a SHA-256 hash of its random session id is kept, in the
+  encrypted database. **Sign out** forgets that browser and revokes its pending approvals;
+  a change of service account forgets every browser.
+- Browsers don't separate cookies by port, so another web app you run on `127.0.0.1` could
+  receive the session cookie. Use `--remember-days 0` if you run untrusted local servers.
 - Every API call also needs an `X-Food-Console` header, which other websites can't send.
 - Content-Security-Policy permits only the SHA-256 hash of the bundled script; `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`.
 - All model and tool text is HTML-escaped before rendering.
@@ -707,6 +719,7 @@ uv run food-cache clear results --server food
 uv run food-cache clear orders               # saved order history used by Stats
 uv run food-cache clear picks                # last dish pick
 uv run food-cache clear usage                # token usage history
+uv run food-cache clear sessions             # browsers remembered by food-ui (they sign in again)
 uv run food-cache clear all
 uv run food-cache clear all --forget-key     # also delete the database and its Keychain key
 ```
@@ -724,6 +737,7 @@ uv run food-cache clear all --forget-key     # also delete the database and its 
 | `FOOD_MODEL`, `ZOMATO_CHAT_MODEL` | `claude-opus-5-5` | The single model used when routing is off |
 | `ZOMATO_CHAT_EFFORT` | `medium` | Reasoning effort when routing is off (`low` … `max`) |
 | `FOOD_UI_PORT` | `8765` | Web UI port |
+| `FOOD_UI_REMEMBER_DAYS` | `30` | Days a signed-in browser stays signed in after last use (`0`: every start) |
 | `MCP_REMOTE_CONFIG_DIR` | `~/.mcp-auth` | Where `mcp-remote` keeps OAuth tokens |
 | `FOOD_CONSOLE_KEY_BACKEND` | Keychain | Set to `file` to keep the cache key in a file instead |
 | `BLINKIT_HEADLESS` | unset | `1` tries headless Chrome (usually blocked by Blinkit's bot check) |
@@ -740,6 +754,12 @@ Server definitions, in the same `mcpServers` format as Claude Desktop, plus loca
       "args": ["${mcp_remote}", "https://mcp-server.zomato.com/mcp"],
       // Local allowlist for every server: the tools allowed to run without asking.
       "readOnlyTools": ["get_order_history", "get_saved_addresses_for_user", "..."]
+    },
+    "swiggy-instamart": {
+      "command": "node",
+      "args": ["${mcp_remote}", "https://mcp.swiggy.com/im"],
+      // Servers with the same group share one sign-in (Swiggy Food, Instamart, Dineout).
+      "sharedLogin": "swiggy"
     },
     "zepto-mcp": {
       "command": "node",
@@ -770,7 +790,7 @@ Haiku and Sonnet requests don't send it.
 
 | Command | What it does | Useful options |
 |---|---|---|
-| `food-ui` | Web dashboard | `--server`, `--port`, `--no-browser`, `--connect-timeout` (180 s), `--history-limit` (50), `--cache-ttl` (60 s), `--profile`, `--config` |
+| `food-ui` | Web dashboard | `--server`, `--port`, `--no-browser`, `--connect-timeout` (180 s), `--history-limit` (50), `--cache-ttl` (60 s), `--remember-days` (30), `--profile`, `--config` |
 | `zomato-chat`, `swiggy-chat`, `district-chat`, `zepto-chat`, `blinkit-chat` | Terminal chat | `--provider`, `--server`, `--model`, `--no-orders`, `-v`, `--profile`, `--config`; subcommands `chat`, `ask`, `pick`, `tools`, `logout` |
 | `food-auth` | Sign in / out / status | `login\|logout\|status`, `--app`, `--force`, `--timeout`, `--kill-stale` |
 | `food-cache` | Inspect or clear the local cache | `info`, `clear [results\|tools\|orders\|picks\|usage\|all]`, `--server`, `--forget-key` |
@@ -788,7 +808,8 @@ Haiku and Sonnet requests don't send it.
 | **offline: not logged in or the login expired** | `uv run food-auth login --app <app>`. |
 | **offline: timed out** | A first-time browser login wasn't finished. Run `food-auth login` first, then start the app. |
 | Login hangs with `Another instance is running the sign-in for this server` | An earlier `mcp-remote` is still holding the login callback port. `food-auth status` shows it; close the other app, or run `food-auth login --app <app> --kill-stale`. |
-| `Not signed in` in the web UI | Open the newest one-time link printed in the terminal; each link works once. |
+| `Not signed in` in the web UI | Open the newest one-time link printed in the terminal; each link works once. After that the browser is remembered (unless you signed out or used `--remember-days 0`). |
+| Swiggy Instamart or Dineout says "not logged in" though Food is | Restart `food-ui` (or click the service in the header): it copies your Swiggy login to them. If Food's login expired too, run `food-auth login --app swiggy`. |
 | Blinkit: `could not start Google Chrome` | Install Google Chrome, or run `uv run playwright install chromium`. |
 | Blinkit shows "Just a moment…" | Blinkit's bot check; solve it in the Chrome window. |
 | Blinkit results are for the wrong area | Set the location first (`select_address` or `set_location`); search results warn when none is set. |
@@ -798,7 +819,7 @@ Haiku and Sonnet requests don't send it.
 
 Service logs are in `.cache/logs/<server>.log`.
 
-**Logging out** (`food-auth logout`) deletes the local tokens only. The services don't
+**Logging out** (`food-auth logout`) deletes the local tokens only (logging out of one Swiggy service logs out all three, since they share a login). The services don't
 offer token revocation, so to cut off access completely, also sign out of all sessions in
 each service's app.
 
@@ -806,7 +827,7 @@ each service's app.
 
 ```bash
 uv sync
-uv run pytest -q          # 97 tests; no accounts or network needed (fake MCP servers)
+uv run pytest -q          # 164 tests; no accounts or network needed (fake MCP servers)
 ```
 
 ### Project layout
@@ -822,6 +843,7 @@ src/food_console/
   nutrition.py       dish picker: candidate schema, listed-nutrition parser, checks, ranking
   payments.py        reviewed structured UPI adapters and bounded QR rendering
   credentials.py     account-change detection for private caches
+  shared_login.py    one sign-in for servers sharing an OAuth login (Swiggy Food/Instamart/Dineout)
   usage.py           token accounting per run: totals, cost at list prices, per-day, per-activity, per-model
   router.py          model routing: task routes, Haiku classifier, in-conversation ratchet
   web.py             web UI server (food-ui)

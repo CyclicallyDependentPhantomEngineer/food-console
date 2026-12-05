@@ -73,6 +73,10 @@ CREATE TABLE IF NOT EXISTS picks_enc (
     data_enc    TEXT NOT NULL,
     saved_at    REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS web_sessions (
+    sid_hash    TEXT PRIMARY KEY,  -- SHA-256 of a food-ui browser session id; never the id itself
+    expires     REAL NOT NULL      -- Unix time
+);
 """
 
 
@@ -357,10 +361,33 @@ class Store:
             "orders": orders,
         }
 
+    # ---- remembered food-ui browsers ----
+    # Not tied to a service account: they say which browser may open this local app.
+    def remember_session(self, sid_hash: str, expires: float) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM web_sessions WHERE expires <= ?", (time.time(),))
+            self.db.execute("INSERT OR REPLACE INTO web_sessions VALUES (?, ?)", (sid_hash, expires))
+
+    def session_expiry(self, sid_hash: str) -> float | None:
+        row = self.db.execute("SELECT expires FROM web_sessions WHERE sid_hash=?", (sid_hash,)).fetchone()
+        return row[0] if row and row[0] > time.time() else None
+
+    def forget_session(self, sid_hash: str) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM web_sessions WHERE sid_hash=?", (sid_hash,))
+
+    def forget_all_sessions(self) -> int:
+        with self.db:
+            return self.db.execute("DELETE FROM web_sessions").rowcount
+
+    def remembered_sessions(self) -> int:
+        return self.db.execute("SELECT count(*) FROM web_sessions WHERE expires > ?", (time.time(),)).fetchone()[0]
+
     def clear(self, what: str = "results", server: str | None = None) -> int:
         tables = {"results": ["tool_results"], "tools": ["tool_defs"], "orders": ["orders_enc", "meta_enc"],
-                  "picks": ["picks_enc"], "usage": ["usage_runs"],
-                  "all": ["tool_results", "tool_defs", "orders_enc", "meta_enc", "picks_enc", "usage_runs", "account_archives"]}[what]
+                  "picks": ["picks_enc"], "usage": ["usage_runs"], "sessions": ["web_sessions"],
+                  "all": ["tool_results", "tool_defs", "orders_enc", "meta_enc", "picks_enc", "usage_runs", "account_archives",
+                          "web_sessions"]}[what]
         n = 0
         with self.db:
             self.db.execute("BEGIN")
@@ -422,16 +449,17 @@ def clear_private_cache() -> None:
 
 
 def main() -> None:
-    """`food-cache info` / `food-cache clear [results|tools|orders|picks|usage|all] [--server NAME]`."""
+    """`food-cache info` / `food-cache clear [results|tools|orders|picks|usage|sessions|all] [--server NAME]`."""
     import argparse
 
     p = argparse.ArgumentParser(prog="food-cache", description="Inspect or clear the local encrypted cache.")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("info", help="show what is cached")
     c = sub.add_parser("clear", help="delete cached data")
-    c.add_argument("what", nargs="?", default="results", choices=["results", "tools", "orders", "picks", "usage", "all"],
+    c.add_argument("what", nargs="?", default="results", choices=["results", "tools", "orders", "picks", "usage", "sessions", "all"],
                    help="results (default): cached tool responses; tools: cached tool lists; "
-                        "orders: saved order history used by Stats; picks: last dish pick; usage: token usage history; all: everything")
+                        "orders: saved order history used by Stats; picks: last dish pick; usage: token usage history; "
+                        "sessions: browsers remembered by food-ui (they must sign in again); all: everything")
     c.add_argument("--server", help="only this server label (zomato, food, instamart, dineout, district, zepto, blinkit); results/tools only")
     c.add_argument("--forget-key", action="store_true",
                    help="with `all`: also delete the database file and its key from the keychain")

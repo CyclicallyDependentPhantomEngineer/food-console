@@ -11,6 +11,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from . import shared_login
 from .agent import MODEL, OrderAgent, ask_yes_no
 from .router import Router
 from .store import Store
@@ -126,10 +127,14 @@ async def _main(args: argparse.Namespace) -> int:
     payments = {labels.get(key, key): entries[key].get("paymentTools", {}) for key in keys}
 
     if args.command == "logout":
-        return _logout(servers)
+        # A shared login (Swiggy Food/Instamart/Dineout) is logged out as one.
+        everything = shared_login.expand(keys, args.config)
+        return _logout(servers + [(key, load_server_params(key, args.config)) for key in everything if key not in keys])
 
+    if copied := shared_login.share(args.config, only=keys):
+        print(shared_login.describe(copied))
     print(f"Connecting to {provider.brand}: {', '.join(label for label, _ in servers)} ...")
-    print("First run opens a browser login per server; mcp-remote caches tokens in ~/.mcp-auth.")
+    print("First run opens a browser login per server (one for all of Swiggy); mcp-remote caches tokens in ~/.mcp-auth.")
 
     store = Store(credential_source=lambda: credential_fingerprint(args.config))
     async with MCPBridge(servers, store=store, read_only_tools=read_only_tools,
