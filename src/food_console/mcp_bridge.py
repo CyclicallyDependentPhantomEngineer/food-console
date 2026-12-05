@@ -222,13 +222,16 @@ def stop_new_remotes(url: str, before: set[int]) -> set[int]:
     return leftover
 
 
-def logout(url: str) -> list[Path]:
-    """Delete the cached OAuth tokens and client registration for one server. Returns removed files."""
+def logout(url: str, *, clear_cache: bool = True) -> list[Path]:
+    """Delete the cached OAuth tokens and client registration for one server. Returns removed files.
+
+    clear_cache=False only when the same account's login is put straight back (a shared login).
+    """
     removed = []
     for path in auth_files(url):
         path.unlink()
         removed.append(path)
-    if removed:
+    if removed and clear_cache:
         from .store import clear_private_cache
         clear_private_cache()
     return removed

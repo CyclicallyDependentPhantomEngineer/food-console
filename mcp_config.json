@@ -21,6 +21,7 @@
         "${mcp_remote}",
         "https://mcp.swiggy.com/food"
       ],
+      "sharedLogin": "swiggy",
       "readOnlyTools": [
         "fetch_food_coupons",
         "get_addresses",
@@ -46,6 +47,7 @@
         "${mcp_remote}",
         "https://mcp.swiggy.com/im"
       ],
+      "sharedLogin": "swiggy",
       "readOnlyTools": [
         "get_addresses",
         "get_cart",
@@ -63,6 +65,7 @@
         "${mcp_remote}",
         "https://mcp.swiggy.com/dineout"
       ],
+      "sharedLogin": "swiggy",
       "readOnlyTools": [
         "get_available_slots",
         "get_booking_status",
@@ -131,5 +134,6 @@
   "_disabled": "disabled: true leaves a server out of default sets (food-ui, --provider all, food-auth --app all); naming it explicitly still works.",
   "_blockedTools": "blockedTools: tools never offered to Claude or the Actions tab. Used for ways to pay without your UPI PIN (Zepto Cash wallet, UPI Reserve Pay mandate). Remove an entry to allow it; it will still ask for approval.",
   "_readOnlyOperations": "Dispatch tools are read-only only for these exact operation argument values; all other operations require approval.",
+  "_sharedLogin": "Servers with the same sharedLogin group use one sign-in: Swiggy Food, Instamart and Dineout are one OAuth resource, so a login made on one is copied to the others when they have none (food-auth login opens the browser once). Logging out of one logs out the group.",
   "_paymentTools": "Swiggy Food checkout uses a live cart review and the documented structured UPI fields. Other reviewed adapters may use uriField/orderField paths plus orderArgument/amountArgument/payeeArgument."
 }
